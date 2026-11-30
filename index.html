@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>部屋見張り</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1416;--panel:#16201f;--ink:#e8f0ee;--sub:#9fb3ae;--line:#2a3836;--ok:#2fbf8f;--warn:#ffb020;--bad:#ff3b5c}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+main{max-width:720px;margin:0 auto;padding:12px max(16px,env(safe-area-inset-left)) 40px}
+h1{font-size:24px;margin:4px 0 10px}
+h2{font-size:17px;margin:18px 0 8px}
+.cam{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3}
+.cam video,.cam canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.status{position:absolute;left:8px;top:8px;padding:4px 10px;border-radius:99px;background:#000a;font-size:14px}
+.status.ok{color:var(--ok)}.status.warn{color:var(--warn)}.status.bad{color:var(--bad)}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+button{font:inherit;min-height:44px;padding:8px 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+button.main{background:var(--ok);color:#04140d;border:0;font-weight:700}
+button.stop{background:var(--bad);color:#fff;border:0;font-weight:700}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chips label{display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--line);border-radius:99px;font-size:14px}
+.chips input{margin:0}
+.chips label:has(input:checked){border-color:var(--ok);background:#2fbf8f22}
+.set{display:grid;grid-template-columns:1fr auto;gap:6px 12px;align-items:center;font-size:15px}
+.set input[type=range]{width:140px}
+.hint{color:var(--sub);font-size:14px;margin:6px 0 0}
+.seen{font-size:14px;color:var(--sub);margin-top:8px}
+#log{list-style:none;padding:0;margin:0;display:grid;gap:8px}
+#log li{display:flex;gap:10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px}
+#log img{width:96px;border-radius:6px}
+#log b{color:var(--bad)}
+#alarm{position:fixed;inset:0;background:#ff3b5ce6;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;z-index:9}
+#alarm p{font-size:26px;font-weight:800;margin:0}
+#alarm button{background:#fff;color:#000;font-size:20px;padding:12px 32px}
+</style>
+</head>
+<body>
+<main>
+  <h1>部屋見張り</h1>
+  <div class="cam">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div id="status" class="status">停止中</div>
+  </div>
+  <div class="row">
+    <button id="startBtn" class="main">見張り開始</button>
+    <button id="stopBtn" hidden>停止</button>
+    <button id="baseBtn">今の状態を基準にする</button>
+  </div>
+  <p class="hint" id="msg">「見張り開始」を押すとカメラが起動します（AIモデルの読み込みに数十秒かかることがあります）。</p>
+  <div class="seen" id="seen"></div>
+
+  <h2>あるべきでないもの（写ったら警報）</h2>
+  <div class="panel"><div class="chips" id="forbidList"></div></div>
+
+  <h2>あるべきもの（見えなくなったら警報）</h2>
+  <div class="panel">
+    <div class="chips" id="needList"></div>
+    <p class="hint">「今の状態を基準にする」で、いま写っている物が自動で選ばれます。</p>
+  </div>
+
+  <h2>設定</h2>
+  <div class="panel set">
+    <span>動きの検知でも警報</span><input type="checkbox" id="useMotion" checked>
+    <span>動きの感度 <span id="motionVal"></span></span><input type="range" id="motionSens" min="1" max="10" value="5">
+    <span>認識の確からしさ <span id="scoreVal"></span></span><input type="range" id="minScore" min="30" max="90" value="55">
+    <span>「見えない」と判断するまで <span id="missVal"></span>秒</span><input type="range" id="missSec" min="3" max="60" value="10">
+    <span>開始後、警報を出さない時間 <span id="armVal"></span>秒</span><input type="range" id="armSec" min="0" max="60" value="10">
+    <span>警報音</span><input type="checkbox" id="useSound" checked>
+  </div>
+
+  <h2>警報の記録</h2>
+  <ul id="log"></ul>
+  <p class="hint" id="noLog">まだ警報はありません。</p>
+</main>
+
+<div id="alarm" hidden>
+  <p id="alarmText"></p>
+  <button id="ackBtn">確認して止める</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+{
+const JA={person:"人",bicycle:"自転車",cat:"猫",dog:"犬",bird:"鳥",backpack:"リュック",umbrella:"傘",handbag:"ハンドバッグ",suitcase:"スーツケース",bottle:"ボトル",cup:"コップ",bowl:"お椀",chair:"椅子",couch:"ソファ",bed:"ベッド","potted plant":"観葉植物","dining table":"テーブル",tv:"テレビ",laptop:"ノートPC",mouse:"マウス",remote:"リモコン",keyboard:"キーボード","cell phone":"スマホ",microwave:"電子レンジ",oven:"オーブン",toaster:"トースター",sink:"流し台",refrigerator:"冷蔵庫",book:"本",clock:"時計",vase:"花瓶",scissors:"はさみ","teddy bear":"ぬいぐるみ","hair drier":"ドライヤー",toothbrush:"歯ブラシ",knife:"ナイフ",toilet:"トイレ"};
+const ja=c=>JA[c]||c;
+const ROOM=Object.keys(JA);
+const $=id=>document.getElementById(id);
+const video=$("video"),ov=$("overlay"),ctx=ov.getContext("2d");
+
+// 設定の保存・復元
+const store={get(k,d){try{const v=localStorage.getItem("rw_"+k);return v===null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{localStorage.setItem("rw_"+k,JSON.stringify(v))}catch(e){}}};
+let forbid=new Set(store.get("forbid",["person"]));
+let need=new Set(store.get("need",[]));
+
+function renderChips(el,set,key){
+  el.innerHTML=ROOM.map(c=>`<label><input type="checkbox" value="${c}" ${set.has(c)?"checked":""}>${ja(c)}</label>`).join("");
+  el.onchange=e=>{const c=e.target.value;e.target.checked?set.add(c):set.delete(c);store.set(key,[...set]);if(key==="need")lastSeen[c]=Date.now();};
+}
+const lastSeen={};
+renderChips($("forbidList"),forbid,"forbid");
+renderChips($("needList"),need,"need");
+
+const sliders=[["motionSens","motionVal",v=>v],["minScore","scoreVal",v=>v+"%"],["missSec","missVal",v=>v],["armSec","armVal",v=>v]];
+for(const [id,out,f] of sliders){const el=$(id);el.value=store.get(id,el.value);const upd=()=>{$(out).textContent=f(el.value);store.set(id,el.value)};el.oninput=upd;upd();}
+for(const id of ["useMotion","useSound"]){const el=$(id);el.checked=store.get(id,el.checked);el.onchange=()=>store.set(id,el.checked);}
+
+let model=null,stream=null,running=false,timer=null,armedAt=0,wakeLock=null,audioCtx=null,lastPreds=[],prevFrame=null,beepTimer=null;
+const hits={},cooldown={};
+const setStatus=(t,cls)=>{const s=$("status");s.textContent=t;s.className="status "+(cls||"")};
+
+async function start(){
+  $("startBtn").disabled=true;
+  try{
+    audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+    audioCtx.resume();
+    setStatus("カメラ起動中…","warn");
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:640},height:{ideal:480}},audio:false});
+    video.srcObject=stream;await video.play();
+    if(!model){setStatus("AIモデル読み込み中…","warn");$("msg").textContent="初回はAIモデルのダウンロードに時間がかかります。";model=await cocoSsd.load({base:"lite_mobilenet_v2"});}
+    try{wakeLock=await navigator.wakeLock?.request("screen")}catch(e){}
+    running=true;armedAt=Date.now()+$("armSec").value*1000;prevFrame=null;
+    const now=Date.now();for(const c of need)lastSeen[c]=now;
+    $("startBtn").hidden=true;$("stopBtn").hidden=false;
+    $("msg").textContent="見張り中です。画面を開いたまま、スマホを固定して置いてください。";
+    loop();
+  }catch(e){
+    setStatus("エラー","bad");
+    $("msg").textContent="カメラを起動できませんでした："+(e.name==="NotAllowedError"?"カメラの使用が許可されていません。":e.message)+"（https のページで開く必要があります）";
+  }finally{$("startBtn").disabled=false;}
+}
+function stop(){
+  running=false;clearTimeout(timer);
+  stream?.getTracks().forEach(t=>t.stop());stream=null;
+  try{wakeLock?.release()}catch(e){}wakeLock=null;
+  ctx.clearRect(0,0,ov.width,ov.height);
+  $("startBtn").hidden=false;$("stopBtn").hidden=true;
+  setStatus("停止中");$("msg").textContent="停止しました。";
+}
+
+// 動き検知：縮小した白黒画像の差分
+const mc=document.createElement("canvas");mc.width=64;mc.height=48;const mctx=mc.getContext("2d",{willReadFrequently:true});
+function motionLevel(){
+  mctx.drawImage(video,0,0,64,48);
+  const d=mctx.getImageData(0,0,64,48).data,g=new Uint8Array(64*48);
+  for(let i=0;i<g.length;i++)g[i]=(d[i*4]+d[i*4+1]+d[i*4+2])/3;
+  let changed=0;
+  if(prevFrame)for(let i=0;i<g.length;i++)if(Math.abs(g[i]-prevFrame[i])>30)changed++;
+  prevFrame=g;return changed/g.length;
+}
+
+async function loop(){
+  if(!running)return;
+  try{
+    const minScore=$("minScore").value/100;
+    const preds=(await model.detect(video,20,0.3)).filter(p=>p.score>=minScore);
+    lastPreds=preds;draw(preds);
+    const now=Date.now(),present=new Set(preds.map(p=>p.class));
+    for(const c of present)lastSeen[c]=now;
+    $("seen").textContent="いま見えている物："+(present.size?[...present].map(ja).join("、"):"なし");
+    const armed=now>=armedAt;
+    if(!armed)setStatus("まもなく見張り開始（"+Math.ceil((armedAt-now)/1000)+"秒）","warn");
+    else setStatus("見張り中","ok");
+
+    // あるべきでないもの：2回連続で見えたら警報
+    for(const c of forbid){hits[c]=present.has(c)?(hits[c]||0)+1:0;if(armed&&hits[c]>=2)alarm("f_"+c,`「${ja(c)}」が写っています`);}
+    // あるべきもの：一定時間見えなければ警報
+    const miss=$("missSec").value*1000;
+    for(const c of need)if(armed&&now-(lastSeen[c]||now)>miss)alarm("n_"+c,`「${ja(c)}」が見当たりません`);
+    // 動き
+    const lv=motionLevel(),th=(11-$("motionSens").value)*0.01;
+    if(armed&&$("useMotion").checked&&lv>th)alarm("motion","動きを検知しました");
+  }catch(e){console.error(e)}
+  timer=setTimeout(loop,700);
+}
+
+function draw(preds){
+  const w=video.videoWidth,h=video.videoHeight;if(!w)return;
+  ov.width=w;ov.height=h;ctx.clearRect(0,0,w,h);ctx.lineWidth=3;ctx.font="bold 18px sans-serif";
+  for(const p of preds){
+    const [x,y,bw,bh]=p.bbox,col=forbid.has(p.class)?"#ff3b5c":need.has(p.class)?"#2fbf8f":"#ffb020";
+    ctx.strokeStyle=col;ctx.strokeRect(x,y,bw,bh);
+    const t=`${ja(p.class)} ${Math.round(p.score*100)}%`;
+    ctx.fillStyle=col;ctx.fillRect(x,Math.max(0,y-24),ctx.measureText(t).width+10,24);
+    ctx.fillStyle="#000";ctx.fillText(t,x+5,Math.max(18,y-6));
+  }
+}
+
+function snapshot(){
+  const c=document.createElement("canvas");c.width=320;c.height=240;
+  const x=c.getContext("2d");x.drawImage(video,0,0,320,240);x.drawImage(ov,0,0,320,240);
+  return c.toDataURL("image/jpeg",0.7);
+}
+
+function alarm(key,text){
+  const now=Date.now();if(cooldown[key]&&now-cooldown[key]<30000)return;
+  cooldown[key]=now;
+  setStatus("警報！","bad");
+  $("alarmText").textContent=text;$("alarm").hidden=false;
+  try{navigator.vibrate?.([400,200,400,200,400])}catch(e){}
+  if($("useSound").checked)startBeep();
+  const li=document.createElement("li");
+  const img=new Image();img.src=snapshot();img.alt="";
+  const box=document.createElement("div"),b=document.createElement("b"),tm=document.createElement("div");
+  b.textContent=text;tm.textContent=new Date().toLocaleString("ja-JP");
+  box.append(b,tm);li.append(img,box);
+  const log=$("log");log.prepend(li);while(log.children.length>30)log.lastChild.remove();
+  $("noLog").hidden=true;
+}
+function beepOnce(){
+  if(!audioCtx)return;
+  const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+  o.type="square";o.frequency.value=880;g.gain.value=0.2;
+  o.connect(g).connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+0.25);
+}
+function startBeep(){if(beepTimer)return;beepOnce();beepTimer=setInterval(beepOnce,600);}
+function stopAlarm(){clearInterval(beepTimer);beepTimer=null;$("alarm").hidden=true;}
+
+$("startBtn").onclick=start;
+$("stopBtn").onclick=stop;
+$("ackBtn").onclick=stopAlarm;
+$("baseBtn").onclick=()=>{
+  if(!running){$("msg").textContent="先に「見張り開始」を押してください。";return;}
+  need=new Set(lastPreds.map(p=>p.class).filter(c=>ROOM.includes(c)&&!forbid.has(c)));
+  store.set("need",[...need]);const now=Date.now();for(const c of need)lastSeen[c]=now;
+  renderChips($("needList"),need,"need");
+  $("msg").textContent=need.size?"基準に登録しました："+[...need].map(ja).join("、"):"認識できた物がありませんでした。";
+};
+document.addEventListener("visibilitychange",async()=>{if(running&&document.visibilityState==="visible"){try{wakeLock=await navigator.wakeLock?.request("screen")}catch(e){}}});
+}
+</script>
+</body>
+</html>
